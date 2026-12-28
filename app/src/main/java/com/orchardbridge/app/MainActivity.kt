@@ -89,6 +89,7 @@ private fun OrchardHome() {
     val context = LocalContext.current
     val usbManager = remember { context.getSystemService(Context.USB_SERVICE) as UsbManager }
     val transport = remember { AndroidIRecoveryTransport(usbManager) }
+    val stageDir = remember { File(context.filesDir, "stage/d10") }
 
     var kernel by remember { mutableStateOf<PickedFile?>(null) }
     var iso by remember { mutableStateOf<PickedFile?>(null) }
@@ -100,6 +101,7 @@ private fun OrchardHome() {
     var usbStatus by remember { mutableStateOf("iPhone пока не подключён.") }
     var usbDevice by remember { mutableStateOf<UsbDevice?>(null) }
     var diagLog by remember { mutableStateOf("Нативный модуль: ${OrchardNative.version()}") }
+    var txLog by remember { mutableStateOf("Ожидаю команду передачи…") }
 
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
@@ -148,42 +150,113 @@ private fun OrchardHome() {
 
     fun runUsbDiag() {
         val device = usbDevice ?: findIPhone()
-        if (device == null) {
-            diagLog = "iPhone не подключён."
-            return
-        }
-        if (!usbManager.hasPermission(device)) {
-            diagLog = "Сначала нажми «Запросить USB-доступ»."
-            return
-        }
+        if (device == null) { diagLog = "iPhone не подключён."; return }
+        if (!usbManager.hasPermission(device)) { diagLog = "Сначала нажми «Запросить USB-доступ»."; return }
         val sb = StringBuilder()
         sb.appendLine("Native: ${OrchardNative.version()}")
         usbManager.openDevice(device)?.use { conn ->
             val fdCheck = OrchardNative.verifyUsbFd(conn.fileDescriptor)
             sb.appendLine("FD bridge check (fd=${conn.fileDescriptor}): $fdCheck (0 = OK)")
-        }
-        if (device.productId == 0x1227) {
-            when (val res = transport.getDfuStatus(device)) {
-                is AndroidIRecoveryTransport.Result.Success ->
-                    sb.appendLine("DFU: status=${res.value.status} state=${res.value.state} poll=${res.value.pollTimeoutMs}ms")
-                is AndroidIRecoveryTransport.Result.Failure ->
-                    sb.appendLine("DFU ошибка: ${res.message}")
+            if (device.productId == 0x1227) {
+                val st = OrchardNative.readDfuStatus(conn.fileDescriptor, 0)
+                if (st != null) sb.appendLine("Native DFU: status=${st.status} state=${st.state} poll=${st.pollTimeoutMs}ms")
+                else sb.appendLine("Native DFU: не удалось прочитать статус")
             }
-        } else if (device.productId == 0x1281) {
+        }
+        if (device.productId == 0x1281) {
             when (val res = transport.queryRecoveryBuildVersion(device)) {
-                is AndroidIRecoveryTransport.Result.Success ->
-                    sb.appendLine("iBoot: ${res.value.value}")
-                is AndroidIRecoveryTransport.Result.Failure ->
-                    sb.appendLine("iBoot ошибка: ${res.message}")
+                is AndroidIRecoveryTransport.Result.Success -> sb.appendLine("iBoot: ${res.value.value}")
+                is AndroidIRecoveryTransport.Result.Failure -> sb.appendLine("iBoot ошибка: ${res.message}")
             }
             when (val id = transport.readRecoveryHardwareIdentity(device)) {
-                is AndroidIRecoveryTransport.Result.Success ->
-                    sb.appendLine("CPID=${id.value.chipId} BDID=${id.value.boardId}")
-                is AndroidIRecoveryTransport.Result.Failure ->
-                    sb.appendLine("ID: ${id.message}")
+                is AndroidIRecoveryTransport.Result.Success -> sb.appendLine("CPID=${id.value.chipId} BDID=${id.value.boardId}")
+                is AndroidIRecoveryTransport.Result.Failure -> sb.appendLine("ID: ${id.message}")
             }
         }
         diagLog = sb.toString().trim()
+    }
+
+    fun sendFileOverDfu(fileName: String) {
+        val device = usbDevice ?: findIPhone()
+        if (device == null || device.productId != 0x1227) {
+            txLog = "Нужен iPhone в DFU-режиме (PID 1227)."
+            return
+        }
+        if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
+        val file = File(stageDir, fileName)
+        if (!file.exists()) { txLog = "Файл не найден: $fileName. Сначала распакуй архив."; return }
+
+        busy = true
+        txLog = "Отправляю $fileName (${file.length() / 1024} KB) по DFU_DNLOAD…"
+        Thread {
+            val result = runCatching {
+                val bytes = file.readBytes()
+                val conn = usbManager.openDevice(device) ?: error("openDevice вернул null")
+                try {
+                    val claim = OrchardNative.claim(conn.fileDescriptor, 0)
+                    if (claim != 0) error("claimInterface вернул $claim")
+                    try {
+                        val rc = OrchardNative.sendDfuPayload(
+                            conn.fileDescriptor,
+                            bytes,
+                            intf = 0,
+                            onProgress = { sent, total ->
+                                (context as? ComponentActivity)?.runOnUiThread {
+                                    txLog = "DFU: $sent / $total байт"
+                                }
+                            }
+                        )
+                        val st = OrchardNative.readDfuStatus(conn.fileDescriptor, 0)
+                        "Готово! rc=$rc, DFU status=${st?.status} state=${st?.state}"
+                    } finally {
+                        OrchardNative.release(conn.fileDescriptor, 0)
+                    }
+                } finally {
+                    conn.close()
+                }
+            }
+            (context as? ComponentActivity)?.runOnUiThread {
+                txLog = result.getOrElse { "Ошибка DFU: ${it.message}" }
+                busy = false
+            }
+        }.start()
+    }
+
+    fun sendFileBulk(fileName: String) {
+        val device = usbDevice ?: findIPhone()
+        if (device == null) { txLog = "iPhone не подключён."; return }
+        if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
+        val file = File(stageDir, fileName)
+        if (!file.exists()) { txLog = "Файл не найден: $fileName. Сначала распакуй архив."; return }
+
+        busy = true
+        txLog = "Отправляю $fileName по Bulk (0xFF)…"
+        Thread {
+            val res = transport.sendFileBulk(device, file) { sent, total ->
+                (context as? ComponentActivity)?.runOnUiThread {
+                    txLog = "Bulk: ${sent / 1024} / ${total / 1024} KB"
+                }
+            }
+            (context as? ComponentActivity)?.runOnUiThread {
+                txLog = when (res) {
+                    is AndroidIRecoveryTransport.Result.Success -> "Отправлено ${res.value} байт."
+                    is AndroidIRecoveryTransport.Result.Failure -> "Ошибка Bulk: ${res.message}"
+                }
+                busy = false
+            }
+        }.start()
+    }
+
+    fun clearOrAbortDfu(isAbort: Boolean) {
+        val device = usbDevice ?: findIPhone()
+        if (device == null || device.productId != 0x1227) { txLog = "Нужен DFU (PID 1227)."; return }
+        if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
+        usbManager.openDevice(device)?.use { conn ->
+            val rc = if (isAbort) OrchardNative.abortDfu(conn.fileDescriptor, 0)
+            else OrchardNative.clearDfuStatus(conn.fileDescriptor, 0)
+            val st = OrchardNative.readDfuStatus(conn.fileDescriptor, 0)
+            txLog = "${if (isAbort) "DFU_ABORT" else "DFU_CLRSTATUS"}: rc=$rc, status=${st?.status} state=${st?.state}"
+        }
     }
 
     fun fileName(uri: Uri): String {
@@ -216,7 +289,7 @@ private fun OrchardHome() {
         Spacer(Modifier.height(4.dp))
         Text("ORCHARD BRIDGE", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Text("Linux для iPhone 7", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Text("Версия 1.8.0 • D10 / A10 + native fd-bridge", color = Muted, fontSize = 13.sp)
+        Text("Версия 1.9.0 • D10 / A10 + native usbdevfs DFU", color = Muted, fontSize = 13.sp)
 
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Panel)) {
@@ -270,7 +343,6 @@ private fun OrchardHome() {
                 status = "Распаковываю ядро D10 в рабочую папку…"
                 val k = kernel!!
                 val d = iso
-                val stageDir = File(context.filesDir, "stage/d10")
                 Thread {
                     val kResult = runCatching {
                         stageKernelArchive(
@@ -298,6 +370,34 @@ private fun OrchardHome() {
             },
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (busy) "Распаковка…" else "Распаковать и проверить комплект") }
+
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Text("3. Передача по USB", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text(txLog, color = Muted, fontSize = 12.sp)
+                Button(
+                    enabled = !busy,
+                    onClick = { sendFileOverDfu("d10.dtb") },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Отправить d10.dtb по DFU (тест)") }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { sendFileBulk("Image.gz") },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Отправить Image.gz (Bulk / 0xFF)") }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { clearOrAbortDfu(isAbort = false) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("DFU Clear Status") }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { clearOrAbortDfu(isAbort = true) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("DFU Abort (сброс в dfuIDLE)") }
+            }
+        }
 
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF1C2A3B))) {
