@@ -166,6 +166,15 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
         if (!file.exists() || !file.isFile) {
             return Result.Failure("File not found: ${file.name}")
         }
+        // DFU (Apple VID 05AC / PID 1227) exposes the DFU class interface,
+        // not the vendor-specific bulk interface used by this transport.
+        if (device.vendorId == 0x05AC && device.productId == 0x1227) {
+            return Result.Failure(
+                "iPhone is in DFU mode (PID 0x1227). This transfer requires a " +
+                    "separate, verified vendor-bulk interface; DFU does not expose it. " +
+                    "No file was sent."
+            )
+        }
 
         var selectedIntf: UsbInterface? = null
         var bulkOut: UsbEndpoint? = null
