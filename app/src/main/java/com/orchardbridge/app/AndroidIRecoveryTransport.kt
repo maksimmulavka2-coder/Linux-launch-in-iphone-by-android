@@ -1,0 +1,152 @@
+package com.orchardbridge.app
+
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+
+class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
+
+    data class DfuStatus(
+        val status: Int,
+        val pollTimeoutMs: Int,
+        val state: Int,
+        val stringIndex: Int
+    )
+
+    sealed class Result<out T> {
+        data class Success<T>(val value: T) : Result<T>()
+        data class Failure(val message: String) : Result<Nothing>()
+    }
+
+    fun getDfuStatus(device: UsbDevice): Result<DfuStatus> {
+        if (!usbManager.hasPermission(device)) {
+            return Result.Failure("USB permission is not granted")
+        }
+        if (device.vendorId != 0x05AC || device.productId != 0x1227) {
+            return Result.Failure("Device is not an Apple iPhone 7 in DFU mode")
+        }
+        if (device.interfaceCount < 1) {
+            return Result.Failure("DFU interface is missing")
+        }
+
+        val intf = device.getInterface(0)
+        if (intf.interfaceClass != 0xFE || intf.interfaceSubclass != 0x01) {
+            return Result.Failure("USB interface is not DFU class 0xFE/0x01")
+        }
+
+        val connection = try {
+            usbManager.openDevice(device)
+        } catch (e: Exception) {
+            return Result.Failure("Could not open USB device: ${e.message ?: e.javaClass.simpleName}")
+        } ?: return Result.Failure("Android returned a null USB connection")
+
+        return try {
+            val bytes = ByteArray(6)
+            val count = connection.controlTransfer(
+                UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_CLASS or 0x01,
+                0x03,
+                0,
+                intf.id,
+                bytes,
+                bytes.size,
+                1500
+            )
+            if (count != 6) {
+                Result.Failure("DFU GETSTATUS returned $count bytes; expected 6")
+            } else {
+                val timeout = (bytes[1].toInt() and 0xFF) or
+                    ((bytes[2].toInt() and 0xFF) shl 8) or
+                    ((bytes[3].toInt() and 0xFF) shl 16)
+                Result.Success(
+                    DfuStatus(
+                        status = bytes[0].toInt() and 0xFF,
+                        pollTimeoutMs = timeout,
+                        state = bytes[4].toInt() and 0xFF,
+                        stringIndex = bytes[5].toInt() and 0xFF
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.Failure("DFU GETSTATUS failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            connection.close()
+        }
+    }
+
+    data class RecoveryBuildVersion(val value: String, val rawByteCount: Int)
+
+    fun queryRecoveryBuildVersion(device: UsbDevice): Result<RecoveryBuildVersion> {
+        if (!usbManager.hasPermission(device)) {
+            return Result.Failure("USB permission is not granted")
+        }
+        if (device.vendorId != 0x05AC || device.productId != 0x1281) {
+            return Result.Failure("Device is not Apple Recovery mode (PID 0x1281)")
+        }
+
+        val connection = try {
+            usbManager.openDevice(device)
+        } catch (e: Exception) {
+            return Result.Failure("Could not open Recovery USB device: ${e.message ?: e.javaClass.simpleName}")
+        } ?: return Result.Failure("Android returned a null Recovery USB connection")
+
+        return try {
+            val command = "getenv build-version".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+            val sent = connection.controlTransfer(0x40, 0x00, 0, 0, command, command.size, 5000)
+            if (sent != command.size) {
+                return Result.Failure("iBoot command transfer returned $sent bytes; expected ${command.size}")
+            }
+
+            val response = ByteArray(256)
+            val received = connection.controlTransfer(0xC0, 0x00, 0, 0, response, response.size, 5000)
+            if (received < 0) {
+                Result.Failure("iBoot response transfer failed: $received")
+            } else {
+                val value = if (received == 0) "" else {
+                    String(response, 0, received, Charsets.UTF_8)
+                        .trim('\u0000', '\r', '\n', ' ', '\t')
+                        .filter { it == '\t' || it.code in 0x20..0x7E }
+                }
+                Result.Success(RecoveryBuildVersion(value, received))
+            }
+        } catch (e: Exception) {
+            Result.Failure("Read-only iBoot query failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            connection.close()
+        }
+    }
+
+    data class RecoveryHardwareIdentity(val chipId: String?, val boardId: String?)
+
+    fun readRecoveryHardwareIdentity(device: UsbDevice): Result<RecoveryHardwareIdentity> {
+        if (!usbManager.hasPermission(device)) {
+            return Result.Failure("USB permission is not granted")
+        }
+        if (device.vendorId != 0x05AC || device.productId != 0x1281) {
+            return Result.Failure("Device is not Apple Recovery mode (PID 0x1281)")
+        }
+
+        val descriptor = try {
+            device.serialNumber ?: ""
+        } catch (e: SecurityException) {
+            return Result.Failure("Android denied access to the USB string descriptor")
+        } catch (e: Exception) {
+            return Result.Failure("Could not read USB string descriptor: ${e.message ?: e.javaClass.simpleName}")
+        }
+        if (descriptor.isBlank()) {
+            return Result.Failure("Recovery USB string descriptor is empty or unavailable")
+        }
+
+        fun field(tag: String): String? {
+            val pattern = "(?:^|\\s)" + tag + ":((?:0[xX])?[0-9A-Fa-f]+)(?:\\s|$)"
+            val match = Regex(pattern).find(descriptor) ?: return null
+            return match.groupValues[1].removePrefix("0x").removePrefix("0X").uppercase()
+        }
+
+        val chipId = field("CPID")
+        val boardId = field("BDID")
+        if (chipId == null && boardId == null) {
+            return Result.Failure("Descriptor was readable, but CPID/BDID fields were not present")
+        }
+        return Result.Success(RecoveryHardwareIdentity(chipId, boardId))
+    }
+}
