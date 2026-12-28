@@ -93,8 +93,10 @@ private fun OrchardHome() {
 
     var kernel by remember { mutableStateOf<PickedFile?>(null) }
     var iso by remember { mutableStateOf<PickedFile?>(null) }
+    var loaderPicked by remember { mutableStateOf<PickedFile?>(null) }
     var kernelCheck by remember { mutableStateOf<KernelCheck?>(null) }
     var isoCheck by remember { mutableStateOf<String?>(null) }
+    var loaderStatus by remember { mutableStateOf("Загрузчик (.bin / pongo.bin) не выбран.") }
     var status by remember { mutableStateOf("Выбери архив ядра D10 и Debian ISO.") }
     var busy by remember { mutableStateOf(false) }
 
@@ -176,6 +178,55 @@ private fun OrchardHome() {
         diagLog = sb.toString().trim()
     }
 
+    fun sendLoaderOverDfu() {
+        val device = usbDevice ?: findIPhone()
+        if (device == null || device.productId != 0x1227) {
+            txLog = "Нужен iPhone в DFU-режиме (PID 1227)."
+            return
+        }
+        if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
+        val loaderFile = File(stageDir, "pongo.bin")
+        if (!loaderFile.exists()) {
+            txLog = "Файл pongo.bin не найден в stage/d10/. Выбери загрузчик (.bin)."
+            return
+        }
+
+        busy = true
+        txLog = "Отправляю загрузчик pongo.bin (${loaderFile.length() / 1024} KB) по DFU…"
+        Thread {
+            val result = runCatching {
+                val bytes = loaderFile.readBytes()
+                val conn = usbManager.openDevice(device) ?: error("openDevice вернул null")
+                try {
+                    val claim = OrchardNative.claim(conn.fileDescriptor, 0)
+                    if (claim != 0) error("claimInterface вернул $claim")
+                    try {
+                        val rc = OrchardNative.sendDfuPayload(
+                            conn.fileDescriptor,
+                            bytes,
+                            intf = 0,
+                            onProgress = { sent, total ->
+                                (context as? ComponentActivity)?.runOnUiThread {
+                                    txLog = "Загрузчик DFU: $sent / $total байт"
+                                }
+                            }
+                        )
+                        val st = OrchardNative.readDfuStatus(conn.fileDescriptor, 0)
+                        "Загрузчик отправлен: rc=$rc, status=${st?.status} state=${st?.state}"
+                    } finally {
+                        OrchardNative.release(conn.fileDescriptor, 0)
+                    }
+                } finally {
+                    conn.close()
+                }
+            }
+            (context as? ComponentActivity)?.runOnUiThread {
+                txLog = result.getOrElse { "Ошибка загрузки PongoOS: ${it.message}" }
+                busy = false
+            }
+        }.start()
+    }
+
     fun sendFileOverDfu(fileName: String) {
         val device = usbDevice ?: findIPhone()
         if (device == null || device.productId != 0x1227) {
@@ -184,7 +235,7 @@ private fun OrchardHome() {
         }
         if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
         val file = File(stageDir, fileName)
-        if (!file.exists()) { txLog = "Файл не найден: $fileName. Сначала распакуй архив."; return }
+        if (!file.exists()) { txLog = "Файл не найден: $fileName."; return }
 
         busy = true
         txLog = "Отправляю $fileName (${file.length() / 1024} KB) по DFU_DNLOAD…"
@@ -222,25 +273,23 @@ private fun OrchardHome() {
         }.start()
     }
 
-    fun sendFileBulk(fileName: String) {
+    fun sendFullLinuxKit() {
         val device = usbDevice ?: findIPhone()
         if (device == null) { txLog = "iPhone не подключён."; return }
         if (!usbManager.hasPermission(device)) { txLog = "Нет USB-разрешения."; return }
-        val file = File(stageDir, fileName)
-        if (!file.exists()) { txLog = "Файл не найден: $fileName. Сначала распакуй архив."; return }
 
         busy = true
-        txLog = "Отправляю $fileName по Bulk (0xFF)…"
+        txLog = "Запускаю отправку комплекта D10 + initrd + ядро…"
         Thread {
-            val res = transport.sendFileBulk(device, file) { sent, total ->
+            val res = transport.bootLinuxKit(device, stageDir, bootCommand = "bootx") { step ->
                 (context as? ComponentActivity)?.runOnUiThread {
-                    txLog = "Bulk: ${sent / 1024} / ${total / 1024} KB"
+                    txLog = step
                 }
             }
             (context as? ComponentActivity)?.runOnUiThread {
                 txLog = when (res) {
-                    is AndroidIRecoveryTransport.Result.Success -> "Отправлено ${res.value} байт."
-                    is AndroidIRecoveryTransport.Result.Failure -> "Ошибка Bulk: ${res.message}"
+                    is AndroidIRecoveryTransport.Result.Success -> res.value
+                    is AndroidIRecoveryTransport.Result.Failure -> "Ошибка запуска: ${res.message}"
                 }
                 busy = false
             }
@@ -281,6 +330,22 @@ private fun OrchardHome() {
             status = "Debian ISO выбран."
         }
     }
+    val loaderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            loaderPicked = PickedFile(uri, fileName(uri))
+            stageDir.mkdirs()
+            val dest = File(stageDir, "pongo.bin")
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(dest).use { out -> inp.copyTo(out) }
+                }
+            }.onSuccess {
+                loaderStatus = "Сохранён pongo.bin (${dest.length() / 1024} KB) из ${loaderPicked?.name}"
+            }.onFailure {
+                loaderStatus = "Ошибка сохранения загрузчика: ${it.message}"
+            }
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().background(Bg).verticalScroll(rememberScrollState()).padding(20.dp),
@@ -289,7 +354,7 @@ private fun OrchardHome() {
         Spacer(Modifier.height(4.dp))
         Text("ORCHARD BRIDGE", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Text("Linux для iPhone 7", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Text("Версия 1.9.0 • D10 / A10 + native usbdevfs DFU", color = Muted, fontSize = 13.sp)
+        Text("Версия 2.0.0 • D10 + initrd + PongoOS/boot", color = Muted, fontSize = 13.sp)
 
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Panel)) {
@@ -317,7 +382,7 @@ private fun OrchardHome() {
                 kernelCheck?.let { check ->
                     Text("Image.gz: ${if (check.image) "OK" else "нет"} • d10.dtb: ${if (check.dtb) "OK" else "нет"} • Модули: ${if (check.modules) "OK" else "нет"}", fontSize = 12.sp)
                     if (check.stagedFiles.isNotEmpty()) {
-                        Text("Сохранено для загрузки:\n" + check.stagedFiles.joinToString("\n") { "• $it" }, color = Accent, fontSize = 11.sp)
+                        Text("Сохранено:\n" + check.stagedFiles.joinToString("\n") { "• $it" }, color = Accent, fontSize = 11.sp)
                     }
                     Text(check.details, color = Muted, fontSize = 11.sp)
                 }
@@ -327,7 +392,7 @@ private fun OrchardHome() {
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Text("2. Debian 13 ARM64 ISO", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text("2. Debian 13 ARM64 ISO + initrd", color = Accent, fontWeight = FontWeight.SemiBold)
                 Text(iso?.name ?: "ISO ещё не выбран", color = Muted, fontSize = 12.sp)
                 OutlinedButton(onClick = { isoPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
                     Text("Выбрать Debian ISO")
@@ -336,56 +401,77 @@ private fun OrchardHome() {
             }
         }
 
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Text("3. Загрузчик (PongoOS / .bin)", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text(loaderStatus, color = Muted, fontSize = 12.sp)
+                OutlinedButton(onClick = { loaderPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Выбрать бинарник загрузчика (.bin)")
+                }
+            }
+        }
+
         Button(
-            enabled = !busy && kernel != null,
+            enabled = !busy && (kernel != null || iso != null),
             onClick = {
                 busy = true
-                status = "Распаковываю ядро D10 в рабочую папку…"
-                val k = kernel!!
+                status = "Распаковываю ядро D10 и извлекаю initrd из ISO…"
+                val k = kernel
                 val d = iso
                 Thread {
-                    val kResult = runCatching {
-                        stageKernelArchive(
-                            context.contentResolver.openInputStream(k.uri) ?: error("Не удалось открыть архив"),
-                            context.cacheDir,
-                            stageDir
-                        )
+                    val kResult = k?.let {
+                        runCatching {
+                            stageKernelArchive(
+                                context.contentResolver.openInputStream(it.uri) ?: error("Не удалось открыть архив"),
+                                context.cacheDir,
+                                stageDir
+                            )
+                        }
                     }
                     val iResult = d?.let {
                         runCatching {
-                            inspectIso(context.contentResolver.openInputStream(it.uri) ?: error("Не удалось открыть ISO"))
+                            val initrdOut = File(stageDir, "initrd.gz")
+                            DebianIsoExtractor.extractInitrd(
+                                context.contentResolver.openInputStream(it.uri) ?: error("Не удалось открыть ISO"),
+                                initrdOut
+                            )
                         }
                     }
                     (context as? ComponentActivity)?.runOnUiThread {
-                        kernelCheck = kResult.getOrNull()
+                        if (kResult != null) kernelCheck = kResult.getOrNull()
                         if (iResult != null) {
-                            isoCheck = iResult.getOrNull() ?: "Ошибка ISO: ${iResult.exceptionOrNull()?.message}"
+                            val ex = iResult.getOrNull()
+                            isoCheck = ex?.message ?: "Ошибка ISO: ${iResult.exceptionOrNull()?.message}"
                         }
-                        status = if (kResult.isSuccess && kResult.getOrNull()?.ready == true)
-                            "Ядро и d10.dtb распакованы в filesDir/stage/d10/ и готовы к передаче."
-                        else "Ошибка распаковки: ${kResult.exceptionOrNull()?.message ?: "проверь состав архива"}"
+                        status = "Готово. Проверь файлы в stage/d10/ и запускай передачу."
                         busy = false
                     }
                 }.start()
             },
             modifier = Modifier.fillMaxWidth()
-        ) { Text(if (busy) "Распаковка…" else "Распаковать и проверить комплект") }
+        ) { Text(if (busy) "Подготовка…" else "Распаковать D10 и извлечь initrd") }
 
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Text("3. Передача по USB", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text("4. Передача и запуск Linux", color = Accent, fontWeight = FontWeight.SemiBold)
                 Text(txLog, color = Muted, fontSize = 12.sp)
                 Button(
                     enabled = !busy,
-                    onClick = { sendFileOverDfu("d10.dtb") },
+                    onClick = { sendLoaderOverDfu() },
                     modifier = Modifier.fillMaxWidth()
-                ) { Text("Отправить d10.dtb по DFU (тест)") }
+                ) { Text("Загрузить pongo.bin по DFU") }
+                Button(
+                    enabled = !busy,
+                    onClick = { sendFullLinuxKit() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Отправить DTB + initrd + ядро и bootx") }
                 OutlinedButton(
                     enabled = !busy,
-                    onClick = { sendFileBulk("Image.gz") },
+                    onClick = { sendFileOverDfu("d10.dtb") },
                     modifier = Modifier.fillMaxWidth()
-                ) { Text("Отправить Image.gz (Bulk / 0xFF)") }
+                ) { Text("Тест: отправить d10.dtb по DFU") }
                 OutlinedButton(
                     enabled = !busy,
                     onClick = { clearOrAbortDfu(isAbort = false) },
@@ -413,31 +499,16 @@ private inline fun android.hardware.usb.UsbDeviceConnection.use(block: (android.
     try { block(this) } finally { close() }
 }
 
-private fun inspectIso(input: InputStream): String {
-    input.use { stream ->
-        var remaining = 32769L
-        while (remaining > 0) {
-            val skipped = stream.skip(remaining)
-            if (skipped <= 0) {
-                if (stream.read() == -1) return "Файл слишком короткий: ISO-9660 не найден."
-                remaining--
-            } else remaining -= skipped
-        }
-        val signature = ByteArray(5)
-        var offset = 0
-        while (offset < signature.size) {
-            val count = stream.read(signature, offset, signature.size - offset)
-            if (count < 0) break
-            offset += count
-        }
-        return if (String(signature, Charsets.US_ASCII) == "CD001") "ISO-9660: сигнатура найдена."
-        else "Сигнатура ISO-9660 не найдена."
-    }
-}
-
 private fun stageKernelArchive(input: InputStream, cacheDir: File, stageDir: File): KernelCheck {
+    // Сохраняем initrd.gz если он уже был извлечён из ISO, чтобы не затирать при перераспаковке ядра
+    val preservedInitrd = File(stageDir, "initrd.gz").takeIf { it.exists() }?.readBytes()
+    val preservedLoader = File(stageDir, "pongo.bin").takeIf { it.exists() }?.readBytes()
+
     if (stageDir.exists()) stageDir.deleteRecursively()
     stageDir.mkdirs()
+
+    if (preservedInitrd != null) File(stageDir, "initrd.gz").writeBytes(preservedInitrd)
+    if (preservedLoader != null) File(stageDir, "pongo.bin").writeBytes(preservedLoader)
 
     val source = File(cacheDir, "orchard-input-${System.nanoTime()}.bin")
     input.use { src ->
