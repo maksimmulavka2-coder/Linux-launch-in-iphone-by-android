@@ -1,0 +1,94 @@
+name: Orchard Bridge Android APK
+
+on:
+  push:
+    branches: [ "main", "iphone7-linux-host" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Locate Android SDK tools
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          test -n "$SDKMANAGER"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build APK
+        run: gradle assembleDebug
+      - name: Verify APK
+        run: |
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orchard-Bridge-1.8.0-Android-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  build-d10-kernel:
+    name: Build Apple A10 kernel, D10 DTB and modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git podman python3
+      - name: Checkout Orchard build recipes
+        uses: actions/checkout@v4
+        with:
+          repository: OrchardLinux/orchard
+          ref: main
+          path: orchard
+      - name: Build D10 kernel, device tree and modules
+        working-directory: orchard
+        run: |
+          export ORCHARD_KERNEL_JOBS=2
+          export ORCHARD_CACHE_DIR="$RUNNER_TEMP/orchard-cache"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          ./kernel/build d10 --output "$GITHUB_WORKSPACE/out/d10"
+      - name: Write build manifest and checksums
+        run: |
+          {
+            echo "Target: iPhone 7 Qualcomm (D10 / iPhone9,1 / T8010)"
+            echo "Orchard recipes commit: $(git -C orchard rev-parse HEAD)"
+            echo "Kernel source lock:"
+            cat orchard/kernel/upstream.lock
+            echo "Built at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Kernel components only; no installer or boot payload."
+          } > out/d10/BUILD-INFO.txt
+          cd out/d10
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          tar -czf orchard-d10-kernel.tar.gz -C out d10
+      - name: Upload D10 kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orchard-D10-Linux-kernel
+          path: |
+            orchard-d10-kernel.tar.gz
+            out/d10/BUILD-INFO.txt
+            out/d10/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
