@@ -2,7 +2,12 @@ package com.orchardbridge.app
 
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
 
 class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
 
@@ -148,5 +153,105 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
             return Result.Failure("Descriptor was readable, but CPID/BDID fields were not present")
         }
         return Result.Success(RecoveryHardwareIdentity(chipId, boardId))
+    }
+
+    /**
+     * Отправка бинарного файла (ядро / DTB / загрузчик) чанками по bulk OUT.
+     * Работает на интерфейсе с классом 0xFF (Recovery / PongoOS / Orchard loader).
+     */
+    fun sendFileBulk(
+        device: UsbDevice,
+        file: File,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): Result<Long> {
+        if (!usbManager.hasPermission(device)) {
+            return Result.Failure("USB permission is not granted")
+        }
+        if (!file.exists() || !file.isFile) {
+            return Result.Failure("File not found: ${file.name}")
+        }
+
+        var selectedIntf: UsbInterface? = null
+        var bulkOut: UsbEndpoint? = null
+        for (i in 0 until device.interfaceCount) {
+            val intf = device.getInterface(i)
+            if (intf.interfaceClass != 0xFF) continue
+            for (e in 0 until intf.endpointCount) {
+                val ep = intf.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT) {
+                    selectedIntf = intf
+                    bulkOut = ep
+                    break
+                }
+            }
+            if (bulkOut != null) break
+        }
+
+        val intf = selectedIntf ?: return Result.Failure("Vendor bulk interface (0xFF) not found")
+        val epOut = bulkOut ?: return Result.Failure("Bulk OUT endpoint not found")
+
+        val conn = usbManager.openDevice(device)
+            ?: return Result.Failure("Could not open USB device")
+
+        var claimed = false
+        return try {
+            claimed = conn.claimInterface(intf, true)
+            if (!claimed) {
+                return Result.Failure("Could not claim interface ${intf.id}")
+            }
+
+            val total = file.length()
+            val startTransfer = conn.controlTransfer(0x41, 0x00, 0x0000, 0x0000, null, 0, 5000)
+            if (startTransfer < 0) {
+                return Result.Failure("Control start transfer failed: $startTransfer")
+            }
+
+            val chunkSize = 0x4000 // 16 KB
+            val buffer = ByteArray(chunkSize)
+            var sentTotal = 0L
+
+            BufferedInputStream(FileInputStream(file)).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    val sent = conn.bulkTransfer(epOut, buffer, read, 5000)
+                    if (sent < 0) {
+                        return Result.Failure("bulkTransfer failed at $sentTotal bytes: $sent")
+                    }
+                    sentTotal += sent
+                    onProgress(sentTotal, total)
+                }
+            }
+            Result.Success(sentTotal)
+        } catch (e: Exception) {
+            Result.Failure("sendFileBulk error: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            if (claimed) runCatching { conn.releaseInterface(intf) }
+            conn.close()
+        }
+    }
+
+    /**
+     * Отправка текстовой команды в консоль iBoot / PongoOS (например, "bootl", "modload").
+     */
+    fun sendCommand(device: UsbDevice, command: String): Result<Int> {
+        if (!usbManager.hasPermission(device)) {
+            return Result.Failure("USB permission is not granted")
+        }
+        val conn = usbManager.openDevice(device)
+            ?: return Result.Failure("Could not open USB device")
+        return try {
+            val payload = command.toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+            val sent = conn.controlTransfer(0x40, 0x00, 0, 0, payload, payload.size, 5000)
+            if (sent != payload.size) {
+                Result.Failure("sendCommand sent $sent of ${payload.size} bytes")
+            } else {
+                Result.Success(sent)
+            }
+        } catch (e: Exception) {
+            Result.Failure("sendCommand error: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            conn.close()
+        }
     }
 }
