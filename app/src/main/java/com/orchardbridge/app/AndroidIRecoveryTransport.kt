@@ -155,10 +155,6 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
         return Result.Success(RecoveryHardwareIdentity(chipId, boardId))
     }
 
-    /**
-     * Отправка бинарного файла (ядро / DTB / загрузчик) чанками по bulk OUT.
-     * Работает на интерфейсе с классом 0xFF (Recovery / PongoOS / Orchard loader).
-     */
     fun sendFileBulk(
         device: UsbDevice,
         file: File,
@@ -206,7 +202,7 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
                 return Result.Failure("Control start transfer failed: $startTransfer")
             }
 
-            val chunkSize = 0x4000 // 16 KB
+            val chunkSize = 0x4000
             val buffer = ByteArray(chunkSize)
             var sentTotal = 0L
 
@@ -231,9 +227,6 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
         }
     }
 
-    /**
-     * Отправка текстовой команды в консоль iBoot / PongoOS (например, "bootl", "modload").
-     */
     fun sendCommand(device: UsbDevice, command: String): Result<Int> {
         if (!usbManager.hasPermission(device)) {
             return Result.Failure("USB permission is not granted")
@@ -253,5 +246,52 @@ class AndroidIRecoveryTransport(private val usbManager: UsbManager) {
         } finally {
             conn.close()
         }
+    }
+
+    /**
+     * Отправляет комплект D10 (DTB -> initrd -> Image.gz) и команду запуска в загрузчик/PongoOS.
+     */
+    fun bootLinuxKit(
+        device: UsbDevice,
+        stageDir: File,
+        bootCommand: String = "bootx",
+        onStep: (String) -> Unit = {}
+    ): Result<String> {
+        val dtb = File(stageDir, "d10.dtb")
+        val initrd = File(stageDir, "initrd.gz")
+        val kernel = listOf(File(stageDir, "Image.gz"), File(stageDir, "Image")).firstOrNull { it.exists() }
+
+        if (!dtb.exists()) return Result.Failure("Отсутствует d10.dtb в ${stageDir.absolutePath}")
+        if (kernel == null) return Result.Failure("Отсутствует Image.gz / Image в ${stageDir.absolutePath}")
+
+        onStep("1/4 Отправка d10.dtb (${dtb.length() / 1024} KB)...")
+        when (val r1 = sendFileBulk(device, dtb)) {
+            is Result.Failure -> return Result.Failure("d10.dtb: ${r1.message}")
+            is Result.Success -> Unit
+        }
+
+        if (initrd.exists() && initrd.length() > 0) {
+            onStep("2/4 Отправка initrd.gz (${initrd.length() / 1024} KB)...")
+            when (val r2 = sendFileBulk(device, initrd)) {
+                is Result.Failure -> return Result.Failure("initrd.gz: ${r2.message}")
+                is Result.Success -> Unit
+            }
+        } else {
+            onStep("2/4 initrd.gz не найден — пропускаю...")
+        }
+
+        onStep("3/4 Отправка ${kernel.name} (${kernel.length() / 1024} KB)...")
+        when (val r3 = sendFileBulk(device, kernel)) {
+            is Result.Failure -> return Result.Failure("${kernel.name}: ${r3.message}")
+            is Result.Success -> Unit
+        }
+
+        onStep("4/4 Отправка команды '$bootCommand'...")
+        when (val r4 = sendCommand(device, bootCommand)) {
+            is Result.Failure -> return Result.Failure("Команда '$bootCommand': ${r4.message}")
+            is Result.Success -> Unit
+        }
+
+        return Result.Success("Комплект передан, команда '$bootCommand' отправлена.")
     }
 }
