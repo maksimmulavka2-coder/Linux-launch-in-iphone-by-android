@@ -14,7 +14,6 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** Мост для native: выдаёт fd, переоткрывает USB после RESET, шлёт логи в UI. */
 class PwnBridge(private val activity: ComponentActivity, private val usb: UsbManager,
                 private val onLog: (String) -> Unit) {
     private var conn: UsbDeviceConnection? = null
@@ -51,7 +50,6 @@ class PwnBridge(private val activity: ComponentActivity, private val usb: UsbMan
                 latch.countDown()
             }
         }
-        // ВАЖНО: broadcast приходит из системы -> RECEIVER_EXPORTED, иначе на 13+ грант может не дойти
         if (Build.VERSION.SDK_INT >= 33) activity.registerReceiver(rx, IntentFilter(action), Context.RECEIVER_EXPORTED)
         else @Suppress("DEPRECATION") activity.registerReceiver(rx, IntentFilter(action))
         try {
@@ -71,12 +69,25 @@ object OrchardActions {
         if (!OrchardNative.hasCheckm8()) { done("Модуль checkm8 не собран (нет liborchard_checkm8)."); return }
         Thread {
             val bridge = PwnBridge(activity, usb, log)
-            val rc = try { OrchardNative.pwnDfu(bridge, 90000, 20, 0) }
-                     catch (t: Throwable) { -99 }
-                     finally { bridge.release() }
+            var rc = -99
+            try {
+                // донор часто остаётся в dfuMANIFEST (state 7/8) — нормализуем перед эксплойтом
+                log("Нормализую состояние DFU…")
+                OrchardNative.pwnReset(bridge, 5000)
+                rc = OrchardNative.pwnDfu(bridge, 90000, 20, 0)
+                if (rc == 0) {
+                    log("Попытка 1 не удалась. Нормализую DFU и пробую ещё раз…")
+                    OrchardNative.pwnReset(bridge, 5000)
+                    rc = OrchardNative.pwnDfu(bridge, 90000, 20, 0)
+                }
+            } catch (t: Throwable) {
+                rc = -99
+            } finally {
+                bridge.release()
+            }
             done(when (rc) {
-                1 -> "PWNED DFU ✅ — теперь «Загрузить pongo.bin по DFU»"
-                0 -> "checkm8 не удался. Переведи iPhone в DFU заново и повтори (см. лог)."
+                1 -> "PWNED DFU ✅ — переткни кабель, затем кнопка 2 (pongo.bin)"
+                0 -> "checkm8 не удался с двух попыток. Переведи iPhone в DFU заново (см. лог)."
                 else -> "Ошибка checkm8: rc=$rc"
             })
         }.start()
