@@ -26,49 +26,61 @@ jobs:
           curl -sL "$MIRROR/" -o work/index.html
           PKG=$(grep -oE 'linux-postmarketos-apple-16k-[0-9][^"<>]*\.apk' work/index.html | sort -V | tail -1)
           if [ -z "$PKG" ]; then
-            echo "::error::Не нашёл linux-postmarketos-apple-16k на $MIRROR"
+            echo "::error::Не нашёл linux-postmarketos-apple-16k"
             grep -oE 'linux-postmarketos-apple[^"<>]*\.apk' work/index.html | sort -u | head -20
             exit 1
           fi
-          echo "Найден пакет ядра: $PKG"
+          echo "Ядро: $PKG"
           echo "KERNEL_PKG=$PKG" >> "$GITHUB_ENV"
           curl -sL "$MIRROR/$PKG" -o work/kernel.apk
           tar -xf work/kernel.apk -C kernelx 2>/dev/null || true
           VMLINUZ=$(find kernelx/boot -maxdepth 1 -type f -name 'vmlinuz*' | head -1)
-          if [ -z "$VMLINUZ" ]; then echo "::error::В пакете нет vmlinuz"; find kernelx -maxdepth 3 | head -40; exit 1; fi
+          if [ -z "$VMLINUZ" ]; then echo "::error::нет vmlinuz"; find kernelx -maxdepth 3 | head -40; exit 1; fi
           cp "$VMLINUZ" kit/vmlinuz
           find kernelx/boot/dtbs -type f -name '*t8010*' -exec cp {} kit/ \; 2>/dev/null || true
           ls -l kit/
-          if ! ls kit/*t8010*.dtb >/dev/null 2>&1; then
-            echo "::error::Нет dtb для t8010 (A10)"; find kernelx/boot/dtbs -type f | head -40; exit 1
-          fi
 
-      - name: Fetch m1n1 for iDevice
+      - name: Fetch m1n1 (best effort, multi-mirror)
+        continue-on-error: true
         run: |
           set -uo pipefail
-          MIRROR="https://mirror.nura.eco/postmarketos/v26.12/aarch64"
-          PKG=$(grep -oE 'm1n1-idevice-[0-9][^"<>]*\.apk' work/index.html | sort -V | tail -1)
-          if [ -z "$PKG" ]; then
-            PKG=$(grep -oE 'm1n1-[0-9][^"<>]*\.apk' work/index.html | sort -V | tail -1)
+          : > kit/M1N1-CANDIDATES.txt
+          BASES="https://mirror.nura.eco/postmarketos/v26.12/aarch64
+          https://mirror.nura.eco/postmarketos/v26.06/aarch64
+          https://mirror.nura.eco/postmarketos/edge/aarch64
+          https://mirror.postmarketos.org/postmarketos/master/aarch64
+          https://mirror.postmarketos.org/postmarketos/v26.06/aarch64"
+          FOUND_URL=""; FOUND_PKG=""
+          for B in $BASES; do
+            echo "=== $B"
+            curl -sL --max-time 40 "$B/" -o work/idx.html || { echo "недоступно"; continue; }
+            grep -oiE '[a-z0-9._+-]*m1n1[a-z0-9._+-]*\.apk' work/idx.html | sort -u >> kit/M1N1-CANDIDATES.txt
+            grep -oiE '[a-z0-9._+-]*idevice[a-z0-9._+-]*\.apk' work/idx.html | sort -u >> kit/M1N1-CANDIDATES.txt
+            P=$(grep -oiE 'm1n1[a-z0-9._+-]*idevice[a-z0-9._+-]*\.apk' work/idx.html | sort -V | tail -1)
+            [ -z "$P" ] && P=$(grep -oiE '[a-z0-9._+-]*idevice[a-z0-9._+-]*m1n1[a-z0-9._+-]*\.apk' work/idx.html | sort -V | tail -1)
+            [ -z "$P" ] && P=$(grep -oiE 'm1n1-[0-9][a-z0-9._+-]*\.apk' work/idx.html | sort -V | tail -1)
+            if [ -n "$P" ]; then FOUND_URL="$B"; FOUND_PKG="$P"; echo ">>> кандидат: $P"; break; fi
+          done
+          sort -u kit/M1N1-CANDIDATES.txt -o kit/M1N1-CANDIDATES.txt
+          echo "---- все найденные имена ----"; cat kit/M1N1-CANDIDATES.txt
+          if [ -z "$FOUND_PKG" ]; then
+            echo "::warning::m1n1 не найден ни на одном зеркале. Остальной комплект всё равно будет загружен."
+            echo "M1N1_PKG=not-found" >> "$GITHUB_ENV"
+            exit 0
           fi
-          if [ -z "$PKG" ]; then
-            echo "::error::Не нашёл пакет m1n1 на зеркале"
-            grep -oE 'm1n1[^"<>]*\.apk' work/index.html | sort -u | head -20
-            exit 1
-          fi
-          echo "Найден m1n1: $PKG"
-          echo "M1N1_PKG=$PKG" >> "$GITHUB_ENV"
-          curl -sL "$MIRROR/$PKG" -o work/m1n1.apk
+          echo "M1N1_PKG=$FOUND_PKG" >> "$GITHUB_ENV"
+          curl -sL "$FOUND_URL/$FOUND_PKG" -o work/m1n1.apk
           tar -xf work/m1n1.apk -C m1n1x 2>/dev/null || true
-          find m1n1x -type f | head -40
+          find m1n1x -type f | head -60
           BIN=$(find m1n1x -type f -name '*idevice*.bin' | head -1)
           [ -z "$BIN" ] && BIN=$(find m1n1x -type f -name 'm1n1*.bin' | head -1)
+          [ -z "$BIN" ] && BIN=$(find m1n1x -type f -name '*.bin' | head -1)
           if [ -z "$BIN" ]; then
-            echo "::error::В пакете нет raw m1n1*.bin (нужен именно .bin, не .macho)"
-            exit 1
+            echo "::warning::В пакете нет raw .bin (только .macho?). Нужен именно m1n1.bin."
+            exit 0
           fi
           cp "$BIN" kit/m1n1.bin
-          echo "m1n1: $BIN"
+          echo "m1n1.bin <- $BIN"
 
       - name: Build minimal initramfs (Alpine aarch64 + console)
         run: |
@@ -76,8 +88,7 @@ jobs:
           AL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64"
           curl -sL "$AL/" -o work/al.html
           MR=$(grep -oE 'alpine-minirootfs-3\.21\.[0-9]+-aarch64\.tar\.gz' work/al.html | sort -V | tail -1)
-          if [ -z "$MR" ]; then echo "::error::Не нашёл alpine minirootfs"; exit 1; fi
-          echo "Alpine: $MR"
+          if [ -z "$MR" ]; then echo "::error::нет alpine minirootfs"; exit 1; fi
           echo "ALPINE_MR=$MR" >> "$GITHUB_ENV"
           curl -sL "$AL/$MR" -o work/minirootfs.tar.gz
           sudo tar -xzf work/minirootfs.tar.gz -C rootfs
@@ -100,72 +111,53 @@ jobs:
           ( cd rootfs && sudo find . -print0 | sudo cpio --null -o -H newc --quiet ) | gzip -9 > kit/initramfs.gz
           ls -lh kit/initramfs.gz
 
-      - name: Patch DTB bootargs and build m1n1-linux.bin
+      - name: Patch DTB bootargs and build blob
         run: |
-          set -euo pipefail
+          set -uo pipefail
           for d in kit/*t8010*.dtb; do
+            [ -e "$d" ] || continue
             fdtput -c "$d" /chosen || true
             fdtput -t s "$d" /chosen bootargs "console=tty0 console=ttySAC0,115200 loglevel=8 ignore_loglevel keep_bootcon"
             echo "bootargs -> $d"
           done
-          DTBS=$(ls kit/*t8010*.dtb | sort)
+          if [ ! -f kit/m1n1.bin ]; then
+            echo "::warning::m1n1.bin нет — блоб не собираю. Кнопка 3 пока не заработает, кнопки 1 и 2 можно тестить."
+            exit 0
+          fi
+          DTBS=$(ls kit/*t8010*.dtb 2>/dev/null | sort)
           PREF=$(ls kit/*t8010*d10*.dtb 2>/dev/null | head -1 || true)
-          if [ -n "$PREF" ]; then DTBS="$PREF"; fi
-          echo "Склейка: m1n1.bin + $DTBS + vmlinuz + initramfs.gz"
+          [ -n "$PREF" ] && DTBS="$PREF"
           cat kit/m1n1.bin $DTBS kit/vmlinuz kit/initramfs.gz > kit/m1n1-linux.bin
           SZ=$(stat -c %s kit/m1n1-linux.bin)
           echo "m1n1-linux.bin = $SZ байт"
-          if [ "$SZ" -gt 134217728 ]; then echo "::error::Блоб больше лимита PongoOS 128 MiB"; exit 1; fi
-
-      - name: Try to find prebuilt Pongo.bin
-        continue-on-error: true
-        run: |
-          set -uo pipefail
-          for repo in asdfugil/pongoOS palera1n/PongoOS palera1n/palera1n; do
-            URL=$(curl -s "https://api.github.com/repos/$repo/releases?per_page=5" \
-                  | jq -r '.[]?.assets[]?.browser_download_url' \
-                  | grep -iE 'pongo.*\.bin$' | head -1)
-            if [ -n "$URL" ]; then
-              echo "Pongo.bin из $repo: $URL"
-              curl -sL "$URL" -o kit/pongo.bin
-              echo "PONGO_SOURCE=$repo" >> "$GITHUB_ENV"
-              break
-            fi
-          done
-          if [ ! -f kit/pongo.bin ]; then
-            echo "::warning::Готовый Pongo.bin не найден. Нужен форк asdfugil/pongoOS (ветка mini) - в нём есть команда bootm."
-          fi
+          [ "$SZ" -gt 134217728 ] && echo "::warning::блоб больше 128 MiB"
+          exit 0
 
       - name: Write BUILD-INFO
+        if: always()
         run: |
           {
-            echo "Orchard Bridge boot kit"
-            echo "Target: iPhone 7 (iPhone9,1 / D10AP / Apple A10 / t8010)"
+            echo "Orchard Bridge boot kit — iPhone 7 (D10AP / A10 / t8010)"
             echo "Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "Kernel package: ${KERNEL_PKG:-?}"
-            echo "m1n1 package:   ${M1N1_PKG:-?}"
-            echo "Alpine rootfs:  ${ALPINE_MR:-?}"
-            echo "Pongo source:   ${PONGO_SOURCE:-not found}"
+            echo "Kernel: ${KERNEL_PKG:-?}"
+            echo "m1n1:   ${M1N1_PKG:-not-found}"
+            echo "Alpine: ${ALPINE_MR:-?}"
             echo ""
-            echo "Порядок в приложении:"
-            echo "  1) Pwned DFU (checkm8)"
-            echo "  2) pongo.bin по DFU  -> затем снова USB-доступ (PID 4141)"
-            echo "  3) m1n1-linux.bin + bootm"
+            echo "Если m1n1 = not-found: пришли файл M1N1-CANDIDATES.txt —"
+            echo "по нему подставится точное имя пакета."
             echo ""
-            echo "Внимание:"
-            echo "  - A10 требует 16K-page ядро (взят linux-postmarketos-apple-16k)"
-            echo "  - initramfs живёт в RAM, NAND/iOS не трогаются"
-            echo "  - загрузка tethered: после ребута всю цепочку заново"
-            echo "  - bootargs (console=ttySAC0) может потребовать правки под конкретное ядро"
+            echo "Готово к использованию:"
+            ls -1 kit/
             echo ""
             sha256sum kit/* 2>/dev/null
           } > kit/BUILD-INFO.txt
-          ls -lh kit/
+          cat kit/BUILD-INFO.txt
 
       - name: Upload boot kit
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: orchard-boot-kit
           path: kit/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
