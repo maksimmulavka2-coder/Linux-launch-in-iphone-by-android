@@ -46,44 +46,43 @@ jobs:
 
       - name: Build m1n1 (idevice) from source
         run: |
-          echo "== probe releases =="
-          URL=""
-          for r in HoolockLinux/m1n1 HoolockLinux/m1n1_old asdfugil/m1n1-idevice; do
-            U=$(curl -s "https://api.github.com/repos/$r/releases?per_page=10" \
-                | jq -r '.[]?.assets[]?.browser_download_url' 2>/dev/null \
-                | grep -iE '\.bin$' | head -1 || true)
-            if [ -n "$U" ]; then URL="$U"; echo "found prebuilt: $U"; break; fi
+          echo "== rust toolchain =="
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show || true
+          rustup target add aarch64-unknown-none-softfloat || true
+          rustup component add rust-src || true
+          echo "-- installed targets:"; rustup target list --installed || true
+          echo "== clone =="
+          rm -rf m1n1src
+          git clone --depth 1 -b idevice https://github.com/HoolockLinux/m1n1.git m1n1src
+          cd m1n1src
+          echo "== make (attempt 1) =="
+          make -j2 > /tmp/m1n1.log 2>&1 || true
+          tail -20 /tmp/m1n1.log
+          if [ ! -f build/m1n1.bin ]; then
+            echo "== make (attempt 2: BUILDSTD=1, core из исходников) =="
+            make BUILDSTD=1 -j2 > /tmp/m1n1b.log 2>&1 || true
+            tail -30 /tmp/m1n1b.log
+          fi
+          BIN=""
+          for c in build/m1n1.bin build/m1n1-idevice.bin; do
+            if [ -f "$c" ]; then BIN="$c"; break; fi
           done
-          if [ -n "$URL" ]; then
-            curl -sL "$URL" -o kit/m1n1.bin || true
+          if [ -z "$BIN" ]; then BIN=$(ls build/*.bin 2>/dev/null | head -1 || true); fi
+          if [ -n "$BIN" ]; then
+            cp "$BIN" ../kit/m1n1.bin
+            echo "copied: $BIN"
           fi
+          cd ..
           if [ ! -s kit/m1n1.bin ]; then
-            echo "== prebuilt нет, клонирую исходники =="
-            rm -rf m1n1src
-            if ! git clone --depth 1 -b idevice https://github.com/HoolockLinux/m1n1.git m1n1src; then
-              if ! git clone --depth 1 https://github.com/HoolockLinux/m1n1.git m1n1src; then
-                git clone --depth 1 -b idevice https://github.com/asdfugil/m1n1-idevice.git m1n1src
-              fi
-            fi
-            cd m1n1src
-            echo "== make =="
-            make -j2 > /tmp/m1n1.log 2>&1 || true
-            tail -30 /tmp/m1n1.log
-            BIN=""
-            for c in build/m1n1.bin build/m1n1-idevice.bin; do
-              if [ -f "$c" ]; then BIN="$c"; break; fi
-            done
-            if [ -z "$BIN" ]; then BIN=$(ls build/*.bin 2>/dev/null | head -1 || true); fi
-            if [ -n "$BIN" ]; then cp "$BIN" ../kit/m1n1.bin; echo "copied: $BIN"; fi
-            cd ..
-          fi
-          if [ -s kit/m1n1.bin ]; then
-            ls -l kit/m1n1.bin
-            head -c 16 kit/m1n1.bin | xxd || true
-          else
-            echo "::error::m1n1.bin не получен ни из релизов, ни из сборки"
+            echo "::error::m1n1.bin не собран (см. хвост лога выше)"
             exit 1
           fi
+          ls -l kit/m1n1.bin
+          head -c 16 kit/m1n1.bin | xxd || true
 
       - name: Build minimal initramfs (Alpine aarch64 + console)
         run: |
