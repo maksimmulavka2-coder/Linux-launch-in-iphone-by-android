@@ -50,6 +50,10 @@ object OrchardNative {
             if (st.status != 0) return -st.status
             if (st.pollTimeoutMs > 0) Thread.sleep(st.pollTimeoutMs.toLong().coerceAtMost(1000L))
         }
+        // DFU-суффикс 16 байт, затем нулевой DNLOAD — порядок как в gaster.
+        // Без суффикса iBoot зависает в dfuMANIFEST (state=7) и не запускает образ.
+        val sufRc = dfuDnload(fd, intf, block, ByteArray(16), 16, 3000)
+        if (sufRc < 0) return sufRc
         val endRc = dfuDnload(fd, intf, block, null, 0, 3000)
         return if (endRc < 0) endRc else payload.size
     }
