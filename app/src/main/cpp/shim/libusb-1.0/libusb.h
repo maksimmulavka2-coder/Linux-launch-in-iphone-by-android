@@ -4,6 +4,7 @@
 #define ORCHARD_SHIM_LIBUSB_H
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>          /* nanosleep / struct timespec для gaster.c на bionic */
 #include <sys/time.h>
 #include <inttypes.h>
 
